@@ -1,0 +1,9 @@
+{
+  "framework": "vite",
+  "functions": {
+    "api/extract-pdf.js": { "maxDuration": 60 },
+    "api/match-products.js": { "maxDuration": 60 },
+    "api/import-purchases.js": { "maxDuration": 60 },
+    "api/customers.js": { "maxDuration": 30 }
+  }
+}
