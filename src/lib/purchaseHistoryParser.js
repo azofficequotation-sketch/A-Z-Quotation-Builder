@@ -66,6 +66,7 @@ const PH_KEYWORDS = {
     "voucher", "voucher no", "vch no", "vch type", "voucher type", "inv no",
     "invoice no", "bill no", "doc type", "type", "ref no", "invoice",
   ],
+  ri: ["r/i", "r i", "i/r", "i r", "ri", "ir"],
   uom: ["uom", "unit", "units", "per"],
   gst: ["gst", "gst%", "gst rate", "tax", "tax%", "tax rate", "igst"],
   address: ["address", "billing address", "party address"],
@@ -157,6 +158,7 @@ function detectPurchaseHeader(aoa) {
       for (const field of [
         "gstin",
         "billDate",
+        "ri",
         "voucher",
         "customer",
         "product",
@@ -211,8 +213,22 @@ function rowLooksCreditNote(row, voucherCol) {
   return row.some((cell) => /^cn\s*[/\-]\s*\d+/i.test(String(cell ?? "").trim()));
 }
 
+function parseRiValue(raw) {
+  const s = String(raw ?? "").trim().toUpperCase();
+  if (s === "I" || s === "ISSUE" || s === "ISSUED" || s === "SALE" || s === "SALES") return "I";
+  if (s === "R" || s === "RECEIPT" || s === "RECEIVED" || s === "PURCHASE") return "R";
+  return "";
+}
+
+function isCashSalesName(name) {
+  return /^cash\s*sales?$/i.test(String(name ?? "").trim());
+}
+
 function shouldPreferRow(existing, incoming) {
   if (!existing) return true;
+  // Sales invoices (I) strictly take priority over Receipts/Purchases (R).
+  if (existing.riType === "R" && incoming.riType === "I") return true;
+  if (existing.riType === "I" && incoming.riType === "R") return false;
   // Regular invoices always take priority over Credit Notes.
   if (existing.isCreditNote && !incoming.isCreditNote) return true;
   if (!existing.isCreditNote && incoming.isCreditNote) return false;
@@ -246,6 +262,9 @@ function cleanCustomerHeader(text) {
   return String(text ?? "")
     .replace(/^\s*(?:party|customer|client|ledger)\s*[:\-]\s*/i, "")
     .replace(/\s+/g, " ")
+    .replace(/[,;]+$/g, "")
+    .replace(/\.{2,}$/g, "")
+    .replace(/[,;\s]+$/g, "")
     .trim();
 }
 
@@ -260,8 +279,13 @@ function extractFallbackRateFromRow(row, productIdx) {
 /**
  * Parses an uploaded Excel/CSV Purchase History ArrayBuffer.
  * mode: "auto" | "flat" | "grouped"
+ * options:
+ *   - salesOnly (default true): when an R/I column exists, keep "I" (Sales Invoice) rows only
+ *     and skip "R" (Receipt / Supplier Purchase / Credit Note) rows.
+ *   - skipCashSales (default true): skip walk-in "Cash Sales" entries.
  */
-export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
+export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto", options = {}) {
+  const { salesOnly = true, skipCashSales = true } = options;
   const wb = XLSX.read(new Uint8Array(arrayBuffer), { type: "array", cellDates: false });
   if (!wb.SheetNames.length) {
     throw new Error("This file has no worksheets.");
@@ -269,7 +293,11 @@ export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
 
   const allRawRows = [];
   let detectedMode = "flat";
+  let hasRIColumn = false;
   let skippedTotals = 0;
+  let skippedReceiptRows = 0;
+  let skippedCreditNoteRows = 0;
+  let skippedCashSalesRows = 0;
   let creditNoteCount = 0;
   const sheetSummaries = [];
 
@@ -320,8 +348,10 @@ export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
     const rateCol = map.rate;
     const dateCol = map.billDate;
     const voucherCol = map.voucher;
+    const riCol = map.ri;
     const uomCol = map.uom;
     const gstCol = map.gst;
+    if (riCol != null) hasRIColumn = true;
 
     let currentParty = "";
     let countForSheet = 0;
@@ -332,8 +362,10 @@ export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
       const nonEmpty = row.some((c) => String(c ?? "").trim() !== "");
       if (!nonEmpty) continue;
 
-      if (isTotalOrNoiseRow(firstCell)) {
-        skippedTotals++;
+      // Only treat Column A as a total/noise row when Column A is actually populated.
+      // Blank Column A rows can be either Col D "Total" rows or valid items missing a Bill No.
+      if (firstCell !== "" && isTotalOrNoiseRow(firstCell)) {
+        if (TOTAL_ROW_RE.test(firstCell)) skippedTotals++;
         continue;
       }
 
@@ -342,10 +374,11 @@ export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
         continue;
       }
 
-      const rawCustomer =
+      const rawCustomer = cleanCustomerHeader(
         sheetMode === "grouped"
           ? currentParty || (map.customer != null ? String(row[map.customer] ?? "").trim() : "")
-          : String(row[customerCol] ?? "").trim();
+          : String(row[customerCol] ?? "").trim()
+      );
 
       const rawProduct = String(row[productCol] ?? "").trim();
 
@@ -367,11 +400,26 @@ export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
         continue;
       }
 
+      const riType = riCol != null ? parseRiValue(row[riCol]) : "";
+      const isCreditNote = rowLooksCreditNote(row, voucherCol);
+      if (isCreditNote) creditNoteCount++;
+
+      // Skip Receipt / Supplier Purchase / CN return rows when salesOnly is enabled.
+      if (riCol != null && salesOnly && riType === "R") {
+        skippedReceiptRows++;
+        if (isCreditNote) skippedCreditNoteRows++;
+        continue;
+      }
+
+      // Skip walk-in "Cash Sales" entries when skipCashSales is enabled.
+      if (skipCashSales && isCashSalesName(rawCustomer)) {
+        skippedCashSalesRows++;
+        continue;
+      }
+
       const rateVal =
         rateCol != null ? parseNumeric(row[rateCol]) : extractFallbackRateFromRow(row, productCol);
       const billDate = dateCol != null ? parseBillDateToIso(row[dateCol]) : null;
-      const isCreditNote = rowLooksCreditNote(row, voucherCol);
-      if (isCreditNote) creditNoteCount++;
 
       const gstVal = gstCol != null ? normalizeGst(row[gstCol]) : null;
       const uomVal = uomCol != null ? String(row[uomCol] ?? "").trim() : "";
@@ -388,6 +436,7 @@ export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
         billDate,
         uom: uomVal,
         gst: gstVal,
+        riType,
         isCreditNote,
       });
       countForSheet++;
@@ -425,9 +474,13 @@ export function parsePurchaseHistoryFile(arrayBuffer, mode = "auto") {
   return {
     rows,
     detectedMode,
+    hasRIColumn,
     rawRowCount: allRawRows.length,
     uniqueCustomerCount: customersSet.size,
     skippedTotals,
+    skippedReceiptRows,
+    skippedCreditNoteRows,
+    skippedCashSalesRows,
     creditNoteCount,
     sheetSummaries,
   };

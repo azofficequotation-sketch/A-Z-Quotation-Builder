@@ -27,6 +27,8 @@ export default function PurchaseHistoryModal({
 }) {
   const [tab, setTab] = useState("import"); // "import" | "customers"
   const [parseMode, setParseMode] = useState("auto"); // "auto" | "flat" | "grouped"
+  const [salesOnly, setSalesOnly] = useState(true);
+  const [skipCashSales, setSkipCashSales] = useState(true);
   const [parsed, setParsed] = useState(null);
   const [fileName, setFileName] = useState("");
   const [error, setError] = useState("");
@@ -57,18 +59,39 @@ export default function PurchaseHistoryModal({
 
   if (!open) return null;
 
-  const handleFile = async (file, overrideMode = parseMode) => {
+  const reparse = (buf, nextMode, nextSalesOnly, nextSkipCash) => {
+    try {
+      const next = parsePurchaseHistoryFile(buf, nextMode, {
+        salesOnly: nextSalesOnly,
+        skipCashSales: nextSkipCash,
+      });
+      setParsed({ ...next, buffer: buf });
+      setError(next.rows.length === 0 ? "No rows found with the selected filters/layout mode." : "");
+    } catch (err) {
+      setError(err?.message || "Failed to re-parse with selected options.");
+    }
+  };
+
+  const handleFile = async (
+    file,
+    overrideMode = parseMode,
+    overrideSalesOnly = salesOnly,
+    overrideSkipCash = skipCashSales
+  ) => {
     if (!file) return;
     setError("");
     setImportResult(null);
     setFileName(file.name);
     try {
       const buf = await file.arrayBuffer();
-      const result = parsePurchaseHistoryFile(buf, overrideMode);
+      const result = parsePurchaseHistoryFile(buf, overrideMode, {
+        salesOnly: overrideSalesOnly,
+        skipCashSales: overrideSkipCash,
+      });
       if (result.rows.length === 0) {
-        setParsed(null);
+        setParsed({ ...result, buffer: buf });
         setError(
-          "No valid customer/product rows were found. Try switching layout mode (Flat vs Grouped ERP/Tally)."
+          "No valid customer/product rows were found. Try switching layout mode (Flat vs Grouped ERP/Tally) or filter options."
         );
         return;
       }
@@ -82,13 +105,21 @@ export default function PurchaseHistoryModal({
   const handleModeSwitch = (nextMode) => {
     setParseMode(nextMode);
     if (parsed?.buffer) {
-      try {
-        const next = parsePurchaseHistoryFile(parsed.buffer, nextMode);
-        setParsed({ ...next, buffer: parsed.buffer });
-        setError(next.rows.length === 0 ? "No rows found with this layout mode." : "");
-      } catch (err) {
-        setError(err?.message || "Failed to re-parse with selected layout mode.");
-      }
+      reparse(parsed.buffer, nextMode, salesOnly, skipCashSales);
+    }
+  };
+
+  const handleSalesOnlyToggle = (checked) => {
+    setSalesOnly(checked);
+    if (parsed?.buffer) {
+      reparse(parsed.buffer, parseMode, checked, skipCashSales);
+    }
+  };
+
+  const handleSkipCashToggle = (checked) => {
+    setSkipCashSales(checked);
+    if (parsed?.buffer) {
+      reparse(parsed.buffer, parseMode, salesOnly, checked);
     }
   };
 
@@ -403,18 +434,45 @@ export default function PurchaseHistoryModal({
                         <button
                           type="button"
                           onClick={runImport}
-                          disabled={importing}
+                          disabled={importing || parsed.rows.length === 0}
                           className="px-4 py-2 rounded text-xs"
                           style={{
                             backgroundColor: C.gold,
                             color: "#fff",
                             fontWeight: 600,
-                            opacity: importing ? 0.7 : 1,
+                            opacity: importing || parsed.rows.length === 0 ? 0.6 : 1,
                           }}
                         >
                           {importing ? importProgress || "Importing…" : `Import ${parsed.rows.length} rows`}
                         </button>
                       </div>
+
+                      {(parsed.hasRIColumn || parsed.skippedCashSalesRows > 0 || !skipCashSales) && (
+                        <div className="flex flex-wrap items-center gap-4 mb-3 text-xs" style={{ color: C.inkDark }}>
+                          {parsed.hasRIColumn && (
+                            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={salesOnly}
+                                onChange={(e) => handleSalesOnlyToggle(e.target.checked)}
+                              />
+                              <span>
+                                Sales invoices only (<code>I</code>) — skip supplier purchases &amp; CN returns (<code>R</code>)
+                              </span>
+                            </label>
+                          )}
+                          {(parsed.skippedCashSalesRows > 0 || !skipCashSales) && (
+                            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={skipCashSales}
+                                onChange={(e) => handleSkipCashToggle(e.target.checked)}
+                              />
+                              <span>Skip &quot;Cash Sales&quot; walk-in entries</span>
+                            </label>
+                          )}
+                        </div>
+                      )}
 
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs mb-3">
                         <div className="p-2 rounded bg-white" style={{ border: `1px solid ${C.border}` }}>
@@ -436,12 +494,32 @@ export default function PurchaseHistoryModal({
                           </div>
                         </div>
                         <div className="p-2 rounded bg-white" style={{ border: `1px solid ${C.border}` }}>
-                          <div style={{ color: C.muted }}>Credit Notes</div>
+                          <div style={{ color: C.muted }}>
+                            {parsed.hasRIColumn && salesOnly ? "Receipts / CN Skipped" : "Credit Notes"}
+                          </div>
                           <div className="text-base" style={{ fontWeight: 700, color: C.inkDark }}>
-                            {parsed.creditNoteCount}
+                            {parsed.hasRIColumn && salesOnly
+                              ? parsed.skippedReceiptRows
+                              : parsed.creditNoteCount}
                           </div>
                         </div>
                       </div>
+
+                      {(parsed.skippedCashSalesRows > 0 ||
+                        (parsed.hasRIColumn && salesOnly && parsed.skippedCreditNoteRows > 0)) && (
+                        <div className="text-xs mb-3" style={{ color: C.muted }}>
+                          {[
+                            parsed.hasRIColumn && salesOnly && parsed.skippedCreditNoteRows > 0
+                              ? `${parsed.skippedCreditNoteRows} Credit Note (CN) rows excluded inside ${parsed.skippedReceiptRows} Receipt rows`
+                              : null,
+                            parsed.skippedCashSalesRows > 0
+                              ? `${parsed.skippedCashSalesRows} "Cash Sales" rows skipped`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </div>
+                      )}
 
                       <div className="overflow-x-auto rounded bg-white" style={{ border: `1px solid ${C.border}` }}>
                         <table className="w-full text-xs" style={{ borderCollapse: "collapse" }}>
