@@ -36,3 +36,14 @@ CREATE INDEX IF NOT EXISTS idx_customer_purchases_customer_id
 
 CREATE INDEX IF NOT EXISTS idx_customers_name_norm
   ON customers (name_norm);
+
+CREATE TABLE IF NOT EXISTS product_gst (
+  id SERIAL PRIMARY KEY,
+  product_name TEXT NOT NULL,
+  product_name_norm TEXT NOT NULL UNIQUE,
+  gst_rate NUMERIC(6, 2) NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_product_gst_name_norm
+  ON product_gst (product_name_norm);

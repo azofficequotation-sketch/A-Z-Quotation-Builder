@@ -18,6 +18,7 @@ import {
   Undo2,
   CheckCircle2,
   Copy,
+  Percent,
 } from "lucide-react";
 import {
   DEFAULT_GST,
@@ -275,9 +276,11 @@ function buildItems(aoa, headerRow, map, combined, appendRemarks) {
       material = `${material} (${String(remarksRaw).trim()})`;
     }
     if (material === "" && qty === "") continue;
-    const gst = parseGst(gstRaw) ?? DEFAULT_GST;
+    const parsedGst = parseGst(gstRaw);
+    const gst = parsedGst ?? DEFAULT_GST;
+    const gstFromSource = parsedGst !== null;
     const rate = parseRate(rateRaw);
-    items.push({ material, qty, uom, gst, rate, flagged });
+    items.push({ material, qty, uom, gst, gstFromSource, rate, flagged });
   }
   return items;
 }
@@ -438,13 +441,16 @@ function normalizeAiItems(rows) {
       const material = String(desc ?? "").trim();
       const qtyNum = qty === null || qty === undefined || qty === "" ? null : parseNumeric(qty);
       const rateNum = rate === null || rate === undefined || rate === "" ? "" : parseRateValue(rate);
-      const gstNum = normalizeGst(gst) ?? DEFAULT_GST;
+      const parsedGst = normalizeGst(gst);
+      const gstNum = parsedGst ?? DEFAULT_GST;
+      const gstFromSource = parsedGst !== null;
       const flagged = qtyNum === null;
       return {
         material,
         qty: flagged ? "" : qtyNum,
         uom: String(uom ?? "").trim(),
         gst: gstNum,
+        gstFromSource,
         rate: rateNum,
         flagged,
       };
@@ -1042,6 +1048,26 @@ export default function QuotationBuilder() {
   const [revertSnapshot, setRevertSnapshot] = useState(null); // snapshot of items before "Revert all"
   const autoDetectedKeyRef = useRef("");
 
+  // Master Stock Item GST% catalog state (Neon Postgres — optional / graceful if unconfigured)
+  const [gstCatalogCount, setGstCatalogCount] = useState(0);
+  const [matchingGst, setMatchingGst] = useState(false);
+  const [gstSummary, setGstSummary] = useState(null); // { text, isError }
+  const gstAutoMatchedKeyRef = useRef("");
+
+  const loadGstCatalogSummary = useCallback(async () => {
+    try {
+      const resp = await fetch("/api/gst-catalog?summary=1");
+      if (!resp.ok) return 0;
+      const data = await resp.json().catch(() => null);
+      if (!data || data.configured === false) return 0;
+      const count = Number(data.totalCount) || 0;
+      setGstCatalogCount(count);
+      return count;
+    } catch {
+      return 0;
+    }
+  }, []);
+
   const loadCustomers = useCallback(async () => {
     try {
       const resp = await fetch("/api/customers");
@@ -1075,7 +1101,8 @@ export default function QuotationBuilder() {
 
   useEffect(() => {
     loadCustomers();
-  }, [loadCustomers]);
+    loadGstCatalogSummary();
+  }, [loadCustomers, loadGstCatalogSummary]);
 
   const recompute = (data, hRow, mapping, combinedFlag, appendFlag = appendRemarks) => {
     const built = buildItems(data, hRow, mapping, combinedFlag, appendFlag);
@@ -1101,6 +1128,8 @@ export default function QuotationBuilder() {
     setSearchClue("");
     setSelectedCustomer(null);
     autoDetectedKeyRef.current = "";
+    setGstSummary(null);
+    gstAutoMatchedKeyRef.current = "";
     const built = buildItems(rows, hRow, autoMapping, isCombined, appendRemarks);
     setItems(built);
   };
@@ -1292,6 +1321,8 @@ export default function QuotationBuilder() {
       setSearchClue("");
       setSelectedCustomer(null);
       autoDetectedKeyRef.current = "";
+      setGstSummary(null);
+      gstAutoMatchedKeyRef.current = "";
       setSheetQueue([{ name: validFiles[0].name, rows: null, sourceFileName: validFiles[0].name }]);
       setSheetIndex(0);
       setSheetResults([]);
@@ -1433,6 +1464,8 @@ export default function QuotationBuilder() {
       setRevertSnapshot(null);
       setMatchSummary(null);
       autoDetectedKeyRef.current = "";
+      setGstSummary(null);
+      gstAutoMatchedKeyRef.current = "";
       setStep(3);
     } catch (err) {
       const detail = err?.message ? ` (${err.message})` : "";
@@ -1729,16 +1762,128 @@ export default function QuotationBuilder() {
     setRevertSnapshot(null);
   };
 
+  const runGstMatching = useCallback(async (sourceItems, { force = false } = {}) => {
+    if (!Array.isArray(sourceItems) || sourceItems.length === 0) return;
+    const candidates = sourceItems
+      .map((it, index) => ({ index, name: String(it.material ?? "").trim(), it }))
+      .filter(({ name, it }) => name !== "" && !it.gstFromSource && (force || !it._gstMatch));
+
+    if (candidates.length === 0) return;
+
+    setMatchingGst(true);
+    setGstSummary(null);
+    try {
+      const resp = await fetch("/api/match-gst", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: candidates.map(({ index, name }) => ({ index, name })),
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data) {
+        throw new Error(data?.error?.message || `GST lookup failed (status ${resp.status}).`);
+      }
+
+      const byIdx = new Map();
+      (data.matches || []).forEach((m) => byIdx.set(m.index, m));
+
+      let changedCount = 0;
+      setItems((prev) =>
+        prev.map((it, idx) => {
+          const hit = byIdx.get(idx);
+          if (!hit || it.gstFromSource) return it;
+          const prevGst = it._gstMatch ? it._gstMatch.originalGst : it.gst;
+          if (Number(prevGst) !== Number(hit.gstRate)) changedCount++;
+          return {
+            ...it,
+            gst: hit.gstRate,
+            _gstMatch: {
+              originalGst: prevGst,
+              matchedGst: hit.gstRate,
+              matchedName: hit.matchedName,
+              method: hit.method || "exact",
+            },
+          };
+        })
+      );
+
+      const parts = [
+        `GST: ${data.matches?.length || 0} matched (${data.exactCount || 0} exact, ${data.aiCount || 0} AI)`,
+      ];
+      if (changedCount > 0) {
+        parts.push(`${changedCount} updated from ${DEFAULT_GST}% default`);
+      }
+      if (data.notice) parts.push(data.notice);
+      setGstSummary({ text: parts.join(" · "), isError: false });
+    } catch (err) {
+      setGstSummary({
+        text: err?.message || "Couldn't auto-fill GST% right now.",
+        isError: true,
+      });
+    } finally {
+      setMatchingGst(false);
+    }
+  }, []);
+
+  // Auto-apply GST% from master catalog when arriving on Step 3 (only for rows without a source GST column).
+  useEffect(() => {
+    if (step !== 3) return;
+    if (!dbConfigured || gstCatalogCount <= 0) return;
+
+    const currentEntry = sheetQueue[sheetIndex];
+    const sheetKey = `${sheetIndex}:${currentEntry?.name || sourceName}:${usedAiExtract ? "ai" : "map"}`;
+    if (gstAutoMatchedKeyRef.current === sheetKey) return;
+    gstAutoMatchedKeyRef.current = sheetKey;
+
+    runGstMatching(items);
+  }, [step, dbConfigured, gstCatalogCount, sheetQueue, sheetIndex, sourceName, usedAiExtract, items, runGstMatching]);
+
+  const gstMatchedCount = useMemo(() => items.filter((it) => Boolean(it._gstMatch)).length, [items]);
+  const gstMissingSourceCount = useMemo(
+    () => items.filter((it) => !it.gstFromSource && String(it.material ?? "").trim() !== "").length,
+    [items]
+  );
+
+  const revertSingleGst = (idx) => {
+    setItems((prev) => {
+      const next = [...prev];
+      const it = next[idx];
+      if (!it?._gstMatch) return prev;
+      const { _gstMatch, ...rest } = it;
+      next[idx] = { ...rest, gst: _gstMatch.originalGst };
+      return next;
+    });
+  };
+
+  const revertAllGst = () => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!it._gstMatch) return it;
+        const { _gstMatch, ...rest } = it;
+        return { ...rest, gst: _gstMatch.originalGst };
+      })
+    );
+    setGstSummary(null);
+  };
+
   const updateItem = (i, field, value) => {
     setItems((prev) => {
       const next = [...prev];
-      next[i] = { ...next[i], [field]: value, flagged: field === "qty" ? false : next[i].flagged };
+      const cur = next[i];
+      if (field === "gst") {
+        // Manual GST edit always overrides any auto-matched GST% suggestion.
+        const { _gstMatch, ...rest } = cur;
+        next[i] = { ...rest, gst: value, gstFromSource: false };
+      } else {
+        next[i] = { ...cur, [field]: value, flagged: field === "qty" ? false : cur.flagged };
+      }
       return next;
     });
   };
 
   const removeItem = (i) => setItems((prev) => prev.filter((_, idx) => idx !== i));
-  const addItem = () => setItems((prev) => [...prev, { material: "", qty: "", uom: "", gst: DEFAULT_GST, rate: "", flagged: false }]);
+  const addItem = () => setItems((prev) => [...prev, { material: "", qty: "", uom: "", gst: DEFAULT_GST, gstFromSource: false, rate: "", flagged: false }]);
 
   const flaggedCount = items.filter((it) => it.flagged).length;
   const isMultiSheet = sheetQueue.length > 1;
@@ -1832,6 +1977,8 @@ export default function QuotationBuilder() {
     setSearchClue("");
     setRevertSnapshot(null);
     autoDetectedKeyRef.current = "";
+    setGstSummary(null);
+    gstAutoMatchedKeyRef.current = "";
     setFormInfo({
       signatory: "rajesh",
       companyName: "",
@@ -2307,8 +2454,8 @@ export default function QuotationBuilder() {
               </div>
             )}
 
-            {/* Revert all / Undo bar */}
-            {(matchedCount > 0 || revertSnapshot) && (
+            {/* Revert all / Undo / GST% bar */}
+            {(matchedCount > 0 || revertSnapshot || gstMatchedCount > 0 || (dbConfigured && gstCatalogCount > 0 && gstMissingSourceCount > 0) || matchingGst || gstSummary) && (
               <div className="mb-3 flex flex-wrap items-center gap-2">
                 {matchedCount > 0 && (
                   <button
@@ -2330,6 +2477,45 @@ export default function QuotationBuilder() {
                     <Undo2 size={12} /> Undo ({revertSnapshot.filter((it) => it._match).length})
                   </button>
                 )}
+                {dbConfigured && gstCatalogCount > 0 && gstMissingSourceCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => runGstMatching(items, { force: true })}
+                    disabled={matchingGst}
+                    className="px-3 py-1.5 rounded text-xs flex items-center gap-1"
+                    style={{
+                      backgroundColor: "#fff",
+                      color: C.inkDark,
+                      border: `1px solid ${C.border}`,
+                      fontWeight: 600,
+                      opacity: matchingGst ? 0.6 : 1,
+                    }}
+                  >
+                    <Percent size={12} style={{ color: C.gold }} />
+                    {matchingGst ? "Matching GST%…" : "Auto-fill GST%"}
+                  </button>
+                )}
+                {gstMatchedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={revertAllGst}
+                    className="px-3 py-1.5 rounded text-xs flex items-center gap-1"
+                    style={{ backgroundColor: "#fff", color: C.muted, border: `1px solid ${C.border}`, fontWeight: 600 }}
+                  >
+                    <RotateCcw size={12} /> Revert GST ({gstMatchedCount})
+                  </button>
+                )}
+                {gstSummary && (
+                  <span
+                    className="text-xs px-2 py-1 rounded"
+                    style={{
+                      backgroundColor: gstSummary.isError ? C.dangerSoft : C.goodSoft,
+                      color: gstSummary.isError ? C.danger : C.good,
+                    }}
+                  >
+                    {gstSummary.text}
+                  </span>
+                )}
               </div>
             )}
 
@@ -2342,7 +2528,7 @@ export default function QuotationBuilder() {
                     <th className="px-2 py-2 text-left" style={{ width: 80 }}>Qty</th>
                     <th className="px-2 py-2 text-left" style={{ width: 90 }}>Uom</th>
                     <th className="px-2 py-2 text-left" style={{ width: 130 }}>Rate</th>
-                    <th className="px-2 py-2 text-left" style={{ width: 76 }}>Gst %</th>
+                    <th className="px-2 py-2 text-left" style={{ width: 92 }}>Gst %</th>
                     <th className="px-2 py-2" style={{ width: 40 }}></th>
                   </tr>
                 </thead>
@@ -2493,8 +2679,30 @@ export default function QuotationBuilder() {
                             onChange={(e) => updateItem(i, "gst", e.target.value === "" ? "" : parseFloat(e.target.value))}
                             aria-label={`GST percent for row ${i + 1}`}
                             className="w-full px-2 py-1 rounded text-sm"
-                            style={{ border: `1px solid ${C.border}`, backgroundColor: "#fff" }}
+                            style={{ border: `1px solid ${it._gstMatch ? C.gold : C.border}`, backgroundColor: "#fff" }}
                           />
+                          {it._gstMatch && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-xs">
+                              <span
+                                style={{
+                                  color: it._gstMatch.method === "exact" ? C.good : C.inkDark,
+                                  fontWeight: 600,
+                                }}
+                                title={`Matched: ${it._gstMatch.matchedName}`}
+                              >
+                                {it._gstMatch.method === "exact" ? "Exact" : "AI"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => revertSingleGst(i)}
+                                className="underline"
+                                style={{ color: C.muted }}
+                                aria-label={`Revert GST for row ${i + 1}`}
+                              >
+                                Revert
+                              </button>
+                            </div>
+                          )}
                         </td>
                         <td className="px-2 py-1 text-center align-top pt-2">
                           <button
@@ -2712,6 +2920,7 @@ export default function QuotationBuilder() {
         dbConfigured={dbConfigured}
         customers={customers}
         onCustomersChanged={loadCustomers}
+        onGstCatalogChanged={loadGstCatalogSummary}
       />
     </div>
   );
